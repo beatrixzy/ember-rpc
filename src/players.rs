@@ -1,7 +1,6 @@
 use crate::config::PlayersConfig;
 use crate::models::{parse_filename_artist_title, TrackInfo};
 use serde_json::Value;
-use std::net::IpAddr;
 use std::process::Command;
 use std::time::Duration;
 
@@ -42,28 +41,6 @@ fn base64_encode(input: &[u8]) -> String {
         });
     }
     out
-}
-
-fn is_public_http_url(url: &str) -> bool {
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://") {
-        r
-    } else {
-        return false;
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("").to_lowercase();
-    if host.is_empty() || host == "localhost" || host.ends_with(".local") || host.ends_with(".lan") {
-        return false;
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => !(v4.is_private() || v4.is_loopback() || v4.is_link_local()),
-            IpAddr::V6(v6) => !v6.is_loopback(),
-        };
-    }
-    host.contains('.')
 }
 
 pub fn parse_apple_music_output(stdout: &str) -> Option<TrackInfo> {
@@ -297,11 +274,10 @@ end tell
 
 pub fn parse_jellyfin_sessions(
     sessions: &[Value],
-    server_url: &str,
+    _server_url: &str,
     username: &str,
     device_name: &str,
 ) -> Option<TrackInfo> {
-    let base = server_url.trim_end_matches('/');
     let want_user = username.trim().to_lowercase();
     let want_dev = device_name.trim().to_lowercase();
 
@@ -379,14 +355,9 @@ pub fn parse_jellyfin_sessions(
             .filter(|v| *v >= 0.0)
             .map(|t| t / 10_000_000.0);
 
-        let artwork_url = if is_public_http_url(base) {
-            item.get("AlbumId")
-                .or_else(|| item.get("Id"))
-                .and_then(Value::as_str)
-                .map(|id| format!("{base}/Items/{id}/Images/Primary?maxWidth=512"))
-        } else {
-            None
-        };
+        // Always resolve Jellyfin artwork in the background pipeline so LAN, Tailscale,
+        // reverse-proxied, or missing-image tracks cleanly upload or fall back to metadata servers.
+        let artwork_url = None;
 
         let client = session
             .get("Client")
@@ -724,4 +695,339 @@ pub fn poll_source(name: &str, cfg: &PlayersConfig) -> Option<TrackInfo> {
         }
         _ => None,
     }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_response_capped(resp: ureq::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() >= 128 {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn extract_apple_music_artwork() -> Option<Vec<u8>> {
+    if !cfg!(all(target_os = "macos", feature = "player-apple-music")) {
+        return None;
+    }
+    let tmp = std::env::temp_dir().join("ember_local_art.dat");
+    let _ = std::fs::remove_file(&tmp);
+    let tmp_str = tmp.to_string_lossy().replace('"', "\\\"");
+    // Keep file I/O outside `tell application "Music"` to avoid macOS -10004 privilege errors.
+    let script = format!(
+        r#"
+set imgData to missing value
+tell application "Music"
+    if player state is playing then
+        set t to current track
+        if exists artworks of t then
+            try
+                set imgData to raw data of artwork 1 of t
+            end try
+        end if
+    end if
+end tell
+if imgData is missing value then
+    return "none"
+end if
+try
+    set fRef to open for access (POSIX file "{tmp_str}") with write permission
+    set eof fRef to 0
+    write imgData to fRef
+    close access fRef
+    return "ok"
+on error
+    try
+        close access (POSIX file "{tmp_str}")
+    end try
+    return "err"
+end try
+"#
+    );
+    let out = silent_command("osascript").args(["-e", &script]).output().ok()?;
+    let ok = out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok";
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let mut bytes = std::fs::read(&tmp).ok();
+    // Convert TIFF/HEIC/PICT or other macOS formats to JPEG via built-in `sips`.
+    let needs_sips = bytes
+        .as_ref()
+        .map(|b| {
+            b.len() >= 128
+                && !b.starts_with(&[0xFF, 0xD8, 0xFF])
+                && !b.starts_with(&[0x89, b'P', b'N', b'G'])
+                && !(b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP")
+        })
+        .unwrap_or(false);
+    if needs_sips {
+        let jpg_tmp = std::env::temp_dir().join("ember_local_art.jpg");
+        let _ = std::fs::remove_file(&jpg_tmp);
+        let sips_ok = silent_command("sips")
+            .args([
+                "-s",
+                "format",
+                "jpeg",
+                "-Z",
+                "512",
+                tmp.to_string_lossy().as_ref(),
+                "--out",
+                jpg_tmp.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if sips_ok {
+            if let Ok(converted) = std::fs::read(&jpg_tmp) {
+                if converted.len() >= 128 {
+                    bytes = Some(converted);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&jpg_tmp);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    bytes.filter(|b| b.len() >= 128)
+}
+
+fn extract_vlc_artwork(host: &str, port: u16, password: &str) -> Option<Vec<u8>> {
+    if !cfg!(feature = "player-vlc") || password.is_empty() {
+        return None;
+    }
+    let url = format!("http://{host}:{port}/art");
+    let auth = format!("Basic {}", base64_encode(format!(":{password}").as_bytes()));
+    let resp = ureq::get(&url)
+        .set("Authorization", &auth)
+        .timeout(Duration::from_secs(2))
+        .call()
+        .ok()?;
+    read_response_capped(resp, 4 * 1024 * 1024)
+}
+
+fn extract_jellyfin_lan_artwork(cfg: &PlayersConfig) -> Option<Vec<u8>> {
+    if !cfg!(feature = "player-jellyfin")
+        || cfg.jellyfin.server_url.trim().is_empty()
+        || cfg.jellyfin.api_key.trim().is_empty()
+    {
+        return None;
+    }
+    let base = normalize_jellyfin_url(&cfg.jellyfin.server_url);
+    let url = format!("{base}/Sessions");
+    let resp = ureq::get(&url)
+        .set(
+            "Authorization",
+            &format!("MediaBrowser Token=\"{}\"", cfg.jellyfin.api_key),
+        )
+        .set("X-Emby-Token", &cfg.jellyfin.api_key)
+        .timeout(Duration::from_secs(2))
+        .call()
+        .ok()?;
+    let data: Value = resp.into_json().ok()?;
+    let sessions = data.as_array()?;
+    let want_user = cfg.jellyfin.username.trim().to_lowercase();
+    let want_dev = cfg.jellyfin.device_name.trim().to_lowercase();
+
+    for session in sessions {
+        if !want_user.is_empty() {
+            let u = session
+                .get("UserName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if u != want_user {
+                continue;
+            }
+        }
+        if !want_dev.is_empty() {
+            let d = session
+                .get("DeviceName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if !d.contains(&want_dev) {
+                continue;
+            }
+        }
+        let item = match session.get("NowPlayingItem") {
+            Some(i) if i.get("Type").and_then(Value::as_str) == Some("Audio") => i,
+            _ => continue,
+        };
+        if session
+            .pointer("/PlayState/IsPaused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let mut candidate_ids = Vec::new();
+        if let Some(aid) = item.get("AlbumId").and_then(Value::as_str) {
+            candidate_ids.push(aid);
+        }
+        if let Some(id) = item.get("Id").and_then(Value::as_str) {
+            if !candidate_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        }
+        for item_id in candidate_ids {
+            let img_url = format!("{base}/Items/{item_id}/Images/Primary?maxWidth=512");
+            if let Ok(img_resp) = ureq::get(&img_url)
+                .set(
+                    "Authorization",
+                    &format!("MediaBrowser Token=\"{}\"", cfg.jellyfin.api_key),
+                )
+                .set("X-Emby-Token", &cfg.jellyfin.api_key)
+                .timeout(Duration::from_secs(3))
+                .call()
+            {
+                if let Some(bytes) = read_response_capped(img_resp, 4 * 1024 * 1024) {
+                    return Some(bytes);
+                }
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn extract_linux_mpris_artwork(ignored_players: &[String]) -> Option<Vec<u8>> {
+    if !cfg!(all(target_os = "linux", feature = "player-linux-mpris")) {
+        return None;
+    }
+    let mut cmd = silent_command("playerctl");
+    if !ignored_players.is_empty() {
+        cmd.arg(format!("--ignore-player={}", ignored_players.join(",")));
+    }
+    cmd.args(["metadata", "mpris:artUrl"]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let art_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if let Some(rest) = art_url.strip_prefix("file://") {
+        let path = percent_decode_path(rest);
+        return std::fs::read(path).ok().filter(|b| b.len() >= 128);
+    }
+    if art_url.starts_with("http://") || art_url.starts_with("https://") {
+        let resp = ureq::get(&art_url).timeout(Duration::from_secs(3)).call().ok()?;
+        return read_response_capped(resp, 4 * 1024 * 1024);
+    }
+    None
+}
+
+fn extract_windows_smtc_artwork() -> Option<Vec<u8>> {
+    if !cfg!(all(target_os = "windows", feature = "player-windows-smtc")) {
+        return None;
+    }
+    let tmp = std::env::temp_dir().join("ember_local_art.dat");
+    let _ = std::fs::remove_file(&tmp);
+    let tmp_str = tmp.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+function Await($WinRtTask, $ResultType) {{
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime] | Out-Null
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$session = $mgr.GetCurrentSession()
+if ($null -eq $session) {{ exit 1 }}
+$media = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+if ($null -eq $media.Thumbnail) {{ exit 1 }}
+$stream = Await ($media.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+$size = [uint32]$stream.Size
+if ($size -lt 128) {{ exit 1 }}
+$reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+$loadOp = $reader.LoadAsync($size)
+$asTaskLoad = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0].MakeGenericMethod([uint32])
+$t = $asTaskLoad.Invoke($null, @($loadOp))
+$t.Wait(-1) | Out-Null
+$bytes = New-Object byte[] $size
+$reader.ReadBytes($bytes)
+[System.IO.File]::WriteAllBytes('{tmp_str}', $bytes)
+"#
+    );
+    let out = silent_command("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output()
+        .or_else(|_| {
+            silent_command("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .output()
+        })
+        .ok()?;
+    let bytes = if out.status.success() {
+        std::fs::read(&tmp).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp);
+    bytes.filter(|b| b.len() >= 128)
+}
+
+/// Attempts to pull embedded/local album art directly from the active player or file.
+/// Runs on the background artwork thread so track polling stays instant.
+pub fn extract_local_artwork(source: &str, cfg: &PlayersConfig) -> Option<Vec<u8>> {
+    if source == "Apple Music" {
+        if let Some(bytes) = extract_apple_music_artwork() {
+            return Some(bytes);
+        }
+    }
+    if source == "VLC" {
+        if let Some(bytes) = extract_vlc_artwork(&cfg.vlc.host, cfg.vlc.port, &cfg.vlc.password) {
+            return Some(bytes);
+        }
+    }
+    if source.starts_with("Jellyfin") {
+        if let Some(bytes) = extract_jellyfin_lan_artwork(cfg) {
+            return Some(bytes);
+        }
+    }
+    if cfg!(target_os = "windows") && source != "ListenBrainz" {
+        if let Some(bytes) = extract_windows_smtc_artwork() {
+            return Some(bytes);
+        }
+    }
+    if cfg!(target_os = "linux") && source != "ListenBrainz" && !source.starts_with("Jellyfin") {
+        if let Some(bytes) = extract_linux_mpris_artwork(&cfg.linux_mpris.ignored_players) {
+            return Some(bytes);
+        }
+    }
+    None
 }

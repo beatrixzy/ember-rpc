@@ -1,8 +1,8 @@
-use crate::artwork::{fetch_free_metadata, EnrichedMeta};
+use crate::artwork::{fetch_free_metadata, fnv1a_64, upload_local_artwork, EnrichedMeta};
 use crate::config::AppConfig;
 use crate::discord_ipc::{build_listening_activity, DiscordIPCClient};
 use crate::models::TrackInfo;
-use crate::players::poll_source;
+use crate::players::{extract_local_artwork, poll_source};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -41,6 +41,8 @@ pub struct RpcCore {
     pub force_resync: bool,
     pub logs: VecDeque<String>,
     art_cache: HashMap<(String, String, String), EnrichedMeta>,
+    art_failures: HashMap<(String, String, String), (u8, f64)>,
+    local_art_url_cache: HashMap<u64, String>,
     enrich_inflight: HashSet<(String, String, String)>,
 }
 
@@ -66,6 +68,8 @@ impl RpcCore {
             force_resync: true,
             logs: VecDeque::with_capacity(120),
             art_cache: HashMap::new(),
+            art_failures: HashMap::new(),
+            local_art_url_cache: HashMap::new(),
             enrich_inflight: HashSet::new(),
         };
         core.load_persisted_state();
@@ -175,7 +179,7 @@ impl RpcCore {
     }
 }
 
-/// Runs one poll + non-blocking artwork + Discord Phoenix sync tick.
+/// Runs one poll + non-blocking artwork (local-first, strict metadata fallback) + Discord Phoenix sync tick.
 pub fn run_tick(shared: &Arc<Mutex<RpcCore>>) -> Option<TrackInfo> {
     let players_cfg = {
         let g = shared.lock().unwrap();
@@ -215,36 +219,101 @@ pub fn run_tick(shared: &Arc<Mutex<RpcCore>>) -> Option<TrackInfo> {
 
     core.idle_since = None;
 
-    // Apply cached cover art immediately, or fetch in a background thread (0ms lag!)
+    // Apply cached cover art immediately, or resolve in a background thread (0ms lag!)
     let key = track.identity_key();
+    let can_retry = match core.art_failures.get(&key) {
+        None => true,
+        Some(&(attempts, last_try)) => attempts < 2 && (now - last_try) >= 10.0,
+    };
+
     if let Some(meta) = core.art_cache.get(&key).cloned() {
         track = track.with_enrichment(meta.artwork_url, meta.track_url, meta.album, meta.duration_sec);
-    } else if (core.config.artwork.use_itunes
-        || core.config.artwork.use_deezer
-        || core.config.artwork.use_musicbrainz)
+    } else if track.artwork_url.is_none()
+        && can_retry
+        && (core.config.artwork.prefer_local_artwork
+            || core.config.artwork.use_itunes
+            || core.config.artwork.use_deezer
+            || core.config.artwork.use_musicbrainz)
         && !core.enrich_inflight.contains(&key)
     {
         core.enrich_inflight.insert(key.clone());
         let shared_bg = Arc::clone(shared);
         let art_cfg = core.config.artwork.clone();
+        let players_bg = core.config.players.clone();
+        let source = track.source.clone();
         let artist = track.artist.clone();
         let title = track.title.clone();
         let album = track.album.clone();
         let key_bg = key.clone();
+
         thread::spawn(move || {
-            let meta = fetch_free_metadata(&artist, &title, &album, &art_cfg);
-            let mut g = shared_bg.lock().unwrap();
-            if g.art_cache.len() > 512 {
-                g.art_cache.clear();
+            let mut meta = EnrichedMeta::default();
+
+            // Priority 1: Pull embedded/local artwork directly from the playing file/player.
+            if art_cfg.prefer_local_artwork {
+                if let Some(raw_bytes) = extract_local_artwork(&source, &players_bg) {
+                    let hash = fnv1a_64(&raw_bytes);
+                    let cached_url = {
+                        let g = shared_bg.lock().unwrap();
+                        g.local_art_url_cache.get(&hash).cloned()
+                    };
+                    if let Some(url) = cached_url {
+                        meta.artwork_url = Some(url);
+                        meta.art_source = Some("local (cached)".to_string());
+                    } else if let Some(url) = upload_local_artwork(&raw_bytes) {
+                        let mut g = shared_bg.lock().unwrap();
+                        if g.local_art_url_cache.len() > 256 {
+                            g.local_art_url_cache.clear();
+                        }
+                        g.local_art_url_cache.insert(hash, url.clone());
+                        meta.artwork_url = Some(url);
+                        meta.art_source = Some("local".to_string());
+                    } else {
+                        let mut g = shared_bg.lock().unwrap();
+                        g.log(format!("[Art] Extracted local cover ({} B) for {artist} — {title}, but upload failed — trying metadata", raw_bytes.len()));
+                    }
+                }
             }
-            let has_new = meta.artwork_url.is_some() || meta.track_url.is_some();
-            g.art_cache.insert(key_bg.clone(), meta);
+
+            // Priority 2: Fallback to strict-matched metadata servers (iTunes / Deezer / MusicBrainz).
+            if meta.artwork_url.is_none() {
+                meta = fetch_free_metadata(&artist, &title, &album, &art_cfg);
+            }
+
+            let mut g = shared_bg.lock().unwrap();
             g.enrich_inflight.remove(&key_bg);
-            if has_new {
+
+            if meta.artwork_url.is_some() {
+                if g.art_cache.len() > 512 {
+                    g.art_cache.clear();
+                }
+                let src_label = meta
+                    .art_source
+                    .clone()
+                    .unwrap_or_else(|| "metadata".to_string());
+                g.art_failures.remove(&key_bg);
+                let url_dbg = meta.artwork_url.clone().unwrap_or_default();
+                g.art_cache.insert(key_bg.clone(), meta);
+                g.log(format!("[Art] Using {src_label} cover for {artist} — {title} ({url_dbg})"));
                 if let Some(ref cur) = g.current_track {
                     if cur.identity_key() == key_bg {
                         g.force_resync = true;
                     }
+                }
+            } else {
+                let attempts = g
+                    .art_failures
+                    .get(&key_bg)
+                    .map(|(a, _)| a.saturating_add(1))
+                    .unwrap_or(1);
+                if g.art_failures.len() > 256 {
+                    g.art_failures.clear();
+                }
+                g.art_failures.insert(key_bg.clone(), (attempts, now_sec()));
+                if attempts == 1 {
+                    g.log(format!("[Art] No cover found yet for {artist} — {title} (will retry once)"));
+                } else {
+                    g.log(format!("[Art] No cover found for {artist} — {title}"));
                 }
             }
         });

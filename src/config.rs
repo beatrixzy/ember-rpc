@@ -64,6 +64,7 @@ impl DiscordConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtworkConfig {
+    pub prefer_local_artwork: bool,
     pub use_itunes: bool,
     pub use_deezer: bool,
     pub use_musicbrainz: bool,
@@ -72,6 +73,7 @@ pub struct ArtworkConfig {
 impl Default for ArtworkConfig {
     fn default() -> Self {
         Self {
+            prefer_local_artwork: true,
             use_itunes: true,
             use_deezer: true,
             use_musicbrainz: true,
