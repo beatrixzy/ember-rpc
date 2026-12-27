@@ -402,7 +402,9 @@ impl PhoenixGuiApp {
     }
 
     fn render_jellyfin_modal(&mut self, ctx: &egui::Context) {
-        if let Some(res) = self.jf_result.lock().unwrap().take() {
+        // Consume background auth result if finished
+        let jf_res = self.jf_result.lock().unwrap().take();
+        if let Some(res) = jf_res {
             self.jf_busy = false;
             match res {
                 Ok((url, token, user)) => {
@@ -436,6 +438,7 @@ impl PhoenixGuiApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(420.0, 260.0))
             .show(ctx, |ui| {
+                // Mode tabs: Sign In vs API Key
                 ui.horizontal(|ui| {
                     let sign_in_btn = egui::Button::new(
                         egui::RichText::new("Sign In")
@@ -653,7 +656,7 @@ impl PhoenixGuiApp {
             .fill(PANEL)
             .rounding(12.0)
             .inner_margin(20.0)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Welcome to Ember")
@@ -809,7 +812,7 @@ impl PhoenixGuiApp {
             .fill(PANEL)
             .rounding(12.0)
             .inner_margin(14.0)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(ref tex) = self.art_texture {
@@ -880,7 +883,7 @@ impl PhoenixGuiApp {
             .fill(PANEL)
             .rounding(12.0)
             .inner_margin(14.0)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("SETTINGS").size(11.0).strong().color(MUTED));
                 ui.add_space(6.0);
@@ -996,7 +999,7 @@ impl PhoenixGuiApp {
             .fill(PANEL)
             .rounding(12.0)
             .inner_margin(12.0)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("ACTIVITY LOG").size(11.0).strong().color(MUTED));
                 ui.add_space(4.0);
