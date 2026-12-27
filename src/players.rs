@@ -414,6 +414,91 @@ pub fn parse_jellyfin_sessions(
     None
 }
 
+pub fn normalize_jellyfin_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+pub fn jellyfin_sign_in(
+    server_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<(String, String), String> {
+    let base = normalize_jellyfin_url(server_url);
+    if base.is_empty() {
+        return Err("Enter your Jellyfin server URL first.".to_string());
+    }
+    let user = username.trim();
+    if user.is_empty() {
+        return Err("Enter your Jellyfin username.".to_string());
+    }
+    let url = format!("{base}/Users/AuthenticateByName");
+    let auth_header =
+        "MediaBrowser Client=\"Ember\", Device=\"Desktop\", DeviceId=\"ember-rpc-client\", Version=\"1.0.0\"";
+    let resp = ureq::post(&url)
+        .set("Authorization", auth_header)
+        .timeout(Duration::from_secs(6))
+        .send_json(serde_json::json!({
+            "Username": user,
+            "Pw": password,
+        }))
+        .map_err(|e| match e {
+            ureq::Error::Status(401, _) => "Invalid username or password (HTTP 401).".to_string(),
+            ureq::Error::Status(code, _) => format!("Jellyfin returned HTTP {code}."),
+            ureq::Error::Transport(t) => format!("Could not reach server: {t}"),
+        })?;
+    let data: Value = resp
+        .into_json()
+        .map_err(|e| format!("Invalid response from Jellyfin: {e}"))?;
+    let token = data
+        .get("AccessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Jellyfin did not return an AccessToken.".to_string())?
+        .to_string();
+    let resolved_user = data
+        .pointer("/User/Name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(user)
+        .to_string();
+    Ok((token, resolved_user))
+}
+
+pub fn jellyfin_verify_api_key(server_url: &str, api_key: &str) -> Result<String, String> {
+    let base = normalize_jellyfin_url(server_url);
+    let key = api_key.trim();
+    if base.is_empty() {
+        return Err("Enter your Jellyfin server URL first.".to_string());
+    }
+    if key.is_empty() {
+        return Err("Enter your Jellyfin API key.".to_string());
+    }
+    let url = format!("{base}/Sessions");
+    ureq::get(&url)
+        .set("Authorization", &format!("MediaBrowser Token=\"{key}\""))
+        .set("X-Emby-Token", key)
+        .timeout(Duration::from_secs(6))
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(401 | 403, _) => {
+                "Invalid API key or insufficient permissions.".to_string()
+            }
+            ureq::Error::Status(code, _) => format!("Jellyfin returned HTTP {code}."),
+            ureq::Error::Transport(t) => format!("Could not reach server: {t}"),
+        })?;
+    Ok("Connected to Jellyfin!".to_string())
+}
+
 pub fn poll_jellyfin(
     server_url: &str,
     api_key: &str,
@@ -426,7 +511,8 @@ pub fn poll_jellyfin(
     {
         return None;
     }
-    let url = format!("{}/Sessions", server_url.trim_end_matches('/'));
+    let base = normalize_jellyfin_url(server_url);
+    let url = format!("{base}/Sessions");
     let resp = ureq::get(&url)
         .set("Authorization", &format!("MediaBrowser Token=\"{api_key}\""))
         .set("X-Emby-Token", api_key)
@@ -434,7 +520,7 @@ pub fn poll_jellyfin(
         .call()
         .ok()?;
     let data: Value = resp.into_json().ok()?;
-    parse_jellyfin_sessions(data.as_array()?, server_url, username, device_name)
+    parse_jellyfin_sessions(data.as_array()?, &base, username, device_name)
 }
 
 pub fn poll_windows_smtc(ignored_apps: &[String]) -> Option<TrackInfo> {
