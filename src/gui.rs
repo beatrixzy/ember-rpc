@@ -21,6 +21,180 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(88, 101, 242);
 const GREEN: egui::Color32 = egui::Color32::from_rgb(35, 165, 90);
 const AMBER: egui::Color32 = egui::Color32::from_rgb(240, 178, 50);
 
+// Native OS window show/hide controller.
+// Needed because eframe 0.29 overrides `with_visible(false)` after frame 1 (egui#3654)
+// and stops polling `ViewportCommand::Visible(true)` while a window is hidden (egui#5229).
+#[derive(Clone, Copy)]
+struct WindowController {
+    #[cfg(windows)]
+    hwnd: isize,
+}
+
+impl WindowController {
+    fn from_creation_context(_cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let hwnd = _cc
+                .window_handle()
+                .ok()
+                .and_then(|wh| match wh.as_raw() {
+                    RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            Self { hwnd }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    fn hide(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = ctx;
+            macos_window::hide();
+        }
+        #[cfg(windows)]
+        {
+            if self.hwnd != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        self.hwnd as windows_sys::Win32::Foundation::HWND,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+    }
+
+    fn show(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            macos_window::show();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        #[cfg(windows)]
+        {
+            if self.hwnd != 0 {
+                unsafe {
+                    let hwnd = self.hwnd as windows_sys::Win32::Foundation::HWND;
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                    );
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_window {
+    use std::ffi::{c_char, c_void};
+
+    extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    extern "C" fn do_hide(_ctx: *mut c_void) {
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+            let msg0: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = msg0(cls, shared_sel);
+            if !app.is_null() {
+                let hide_sel = sel_registerName(c"hide:".as_ptr());
+                let msg1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg1(app, hide_sel, std::ptr::null_mut());
+            }
+        }
+    }
+
+    extern "C" fn do_show(_ctx: *mut c_void) {
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+            let msg0: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = msg0(cls, shared_sel);
+            if !app.is_null() {
+                let unhide_sel = sel_registerName(c"unhide:".as_ptr());
+                let msg1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg1(app, unhide_sel, std::ptr::null_mut());
+
+                let act_sel = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+                let msg_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg_bool(app, act_sel, 1);
+            }
+        }
+    }
+
+    pub fn hide() {
+        unsafe {
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                std::ptr::null_mut(),
+                do_hide,
+            );
+        }
+    }
+
+    pub fn show() {
+        unsafe {
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                std::ptr::null_mut(),
+                do_show,
+            );
+        }
+    }
+}
+
 struct DecodedArt {
     url: String,
     size: [usize; 2],
@@ -31,6 +205,8 @@ pub struct PhoenixGuiApp {
     shared: Arc<Mutex<RpcCore>>,
     running: Arc<AtomicBool>,
     allow_close: Arc<AtomicBool>,
+    window_ctrl: WindowController,
+    pending_initial_hide: u8,
     _tray: Option<TrayIcon>,
     draft: AppConfig,
     setup_mode: bool,
@@ -54,20 +230,23 @@ fn load_tray_icon_image() -> Option<TrayIconImage> {
 
 fn init_system_tray(
     ctx: egui::Context,
+    window_ctrl: WindowController,
     shared: Arc<Mutex<RpcCore>>,
     running: Arc<AtomicBool>,
     allow_close: Arc<AtomicBool>,
 ) -> Option<TrayIcon> {
     let show_item = MenuItem::new("Open Ember", true, None);
+    let hide_item = MenuItem::new("Hide to Tray", true, None);
     let resync_item = MenuItem::new("Re-sync Discord", true, None);
     let sep = PredefinedMenuItem::separator();
     let quit_item = MenuItem::new("Quit Ember", true, None);
 
     let show_id = show_item.id().clone();
+    let hide_id = hide_item.id().clone();
     let resync_id = resync_item.id().clone();
     let quit_id = quit_item.id().clone();
 
-    let menu = Menu::with_items(&[&show_item, &resync_item, &sep, &quit_item]).ok()?;
+    let menu = Menu::with_items(&[&show_item, &hide_item, &resync_item, &sep, &quit_item]).ok()?;
 
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -77,17 +256,14 @@ fn init_system_tray(
     }
     let tray = builder.build().ok()?;
 
-    // Listen for tray menu clicks on a dedicated background thread so clicking "Open Ember"
-    // or "Quit Ember" still responds immediately even while the main window is hidden.
     thread::spawn(move || {
         let menu_rx = MenuEvent::receiver();
         while running.load(Ordering::SeqCst) {
             if let Ok(event) = menu_rx.recv_timeout(Duration::from_millis(200)) {
                 if event.id == show_id {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.request_repaint();
+                    window_ctrl.show(&ctx);
+                } else if event.id == hide_id {
+                    window_ctrl.hide(&ctx);
                 } else if event.id == resync_id {
                     shared.lock().unwrap().force_reconnect();
                     ctx.request_repaint();
@@ -116,6 +292,7 @@ impl PhoenixGuiApp {
         cc: &eframe::CreationContext<'_>,
         shared: Arc<Mutex<RpcCore>>,
         running: Arc<AtomicBool>,
+        start_minimized: bool,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
@@ -132,17 +309,24 @@ impl PhoenixGuiApp {
         };
         let setup_mode = !draft.discord.has_valid_client_id();
         let allow_close = Arc::new(AtomicBool::new(false));
+        let window_ctrl = WindowController::from_creation_context(cc);
         let tray = init_system_tray(
             cc.egui_ctx.clone(),
+            window_ctrl,
             Arc::clone(&shared),
             Arc::clone(&running),
             Arc::clone(&allow_close),
         );
 
+        // Wait 2 frames before hiding so eframe finishes its forced initial `set_visible(true)`.
+        let pending_initial_hide = if start_minimized && tray.is_some() { 2 } else { 0 };
+
         Self {
             shared,
             running,
             allow_close,
+            window_ctrl,
+            pending_initial_hide,
             _tray: tray,
             draft,
             setup_mode,
@@ -184,7 +368,6 @@ impl PhoenixGuiApp {
     }
 
     fn maybe_fetch_artwork_texture(&mut self, ctx: &egui::Context, url: Option<&str>) {
-        // Upload finished background decode if ready
         if let Some(decoded) = self.pending_art.lock().unwrap().take() {
             let img = egui::ColorImage::from_rgba_unmultiplied(decoded.size, &decoded.rgba);
             self.art_texture = Some(ctx.load_texture(
@@ -356,6 +539,9 @@ impl PhoenixGuiApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Quit").clicked() {
                     self.quit_app(ctx);
+                }
+                if self._tray.is_some() && ui.button("Hide").clicked() {
+                    self.window_ctrl.hide(ctx);
                 }
                 if ui.button("Re-sync").clicked() {
                     self.shared.lock().unwrap().force_reconnect();
@@ -596,6 +782,15 @@ impl PhoenixGuiApp {
 
 impl eframe::App for PhoenixGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pending_initial_hide > 0 {
+            self.pending_initial_hide -= 1;
+            if self.pending_initial_hide == 0 {
+                self.window_ctrl.hide(ctx);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
         // Closing the window hides it to the menu bar / system tray instead of killing RPC,
         // unless the user explicitly clicked "Quit" or no tray icon is available.
         if ctx.input(|i| i.viewport().close_requested())
@@ -603,7 +798,7 @@ impl eframe::App for PhoenixGuiApp {
             && self._tray.is_some()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_ctrl.hide(ctx);
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -657,7 +852,7 @@ pub fn run_native_gui(
     eframe::run_native(
         "Ember",
         options,
-        Box::new(move |cc| Ok(Box::new(PhoenixGuiApp::new(cc, shared, running)))),
+        Box::new(move |cc| Ok(Box::new(PhoenixGuiApp::new(cc, shared, running, start_minimized)))),
     )
     .map_err(|e| format!("Failed to launch native GUI: {e}"))
 }
