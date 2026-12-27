@@ -703,42 +703,43 @@ fn upload_to_litterbox(data: &[u8], filename: &str, mime: &str) -> Result<String
     }
 }
 
-fn upload_to_tmpfiles(data: &[u8], filename: &str, mime: &str) -> Result<String, String> {
-    let boundary = format!("----EmberTmpBoundary{}", fnv1a_64(data));
-    let mut body = Vec::with_capacity(data.len() + 256);
+fn upload_to_catbox(data: &[u8], filename: &str, mime: &str) -> Result<String, String> {
+    let boundary = format!("----EmberCatboxBoundary{}", fnv1a_64(data));
+    let mut body = Vec::with_capacity(data.len() + 384);
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
         )
         .as_bytes(),
     );
     body.extend_from_slice(data);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    let resp = ureq::post("https://tmpfiles.org/api/v1/upload")
+    let resp = ureq::post("https://catbox.moe/user/api.php")
         .set("User-Agent", "curl/8.7.1")
-        .set("Accept", "application/json")
+        .set("Accept", "*/*")
         .set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
         )
         .timeout(Duration::from_secs(8))
         .send_bytes(&body)
-        .map_err(|e| format!("tmpfiles: {e}"))?;
-    let json = resp
-        .into_json::<Value>()
-        .map_err(|e| format!("tmpfiles json: {e}"))?;
-    let raw_url = json
-        .pointer("/data/url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "tmpfiles: missing data.url".to_string())?;
-    let direct = raw_url
-        .replace("http://tmpfiles.org/", "https://tmpfiles.org/dl/")
-        .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/");
-    if direct.starts_with("https://tmpfiles.org/dl/") {
-        Ok(direct)
+        .map_err(|e| format!("catbox: {e}"))?;
+    let url = resp
+        .into_string()
+        .map_err(|e| format!("catbox read: {e}"))?
+        .trim()
+        .to_string();
+    if url.starts_with("https://") {
+        Ok(url)
     } else {
-        Err(format!("tmpfiles bad url: {raw_url}"))
+        Err(format!("catbox bad resp: {url}"))
     }
 }
 
@@ -810,20 +811,20 @@ fn upload_to_0x0(data: &[u8], filename: &str, mime: &str) -> Result<String, Stri
     }
 }
 
-/// Uploads local/embedded album art to a temporary anonymous HTTPS host
-/// (Litterbox -> tmpfiles.org -> uguu.se -> 0x0.st) so Discord Rich Presence can display it.
+/// Uploads local/embedded album art to a Discord-compatible anonymous HTTPS host
+/// (uguu.se -> Litterbox -> catbox.moe -> 0x0.st) so Discord Rich Presence can render it.
 pub fn upload_local_artwork(raw_bytes: &[u8]) -> Result<String, String> {
     let (data, filename, mime) = prepare_upload_image(raw_bytes)?;
     let mut errs = Vec::new();
+    match upload_to_uguu(&data, filename, mime) {
+        Ok(u) => return Ok(u),
+        Err(e) => errs.push(e),
+    }
     match upload_to_litterbox(&data, filename, mime) {
         Ok(u) => return Ok(u),
         Err(e) => errs.push(e),
     }
-    match upload_to_tmpfiles(&data, filename, mime) {
-        Ok(u) => return Ok(u),
-        Err(e) => errs.push(e),
-    }
-    match upload_to_uguu(&data, filename, mime) {
+    match upload_to_catbox(&data, filename, mime) {
         Ok(u) => return Ok(u),
         Err(e) => errs.push(e),
     }
