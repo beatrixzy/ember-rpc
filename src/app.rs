@@ -260,17 +260,22 @@ pub fn run_tick(shared: &Arc<Mutex<RpcCore>>) -> Option<TrackInfo> {
                     if let Some(url) = cached_url {
                         meta.artwork_url = Some(url);
                         meta.art_source = Some("local (cached)".to_string());
-                    } else if let Some(url) = upload_local_artwork(&raw_bytes) {
-                        let mut g = shared_bg.lock().unwrap();
-                        if g.local_art_url_cache.len() > 256 {
-                            g.local_art_url_cache.clear();
-                        }
-                        g.local_art_url_cache.insert(hash, url.clone());
-                        meta.artwork_url = Some(url);
-                        meta.art_source = Some("local".to_string());
                     } else {
-                        let mut g = shared_bg.lock().unwrap();
-                        g.log(format!("[Art] Extracted local cover ({} B) for {artist} — {title}, but upload failed — trying metadata", raw_bytes.len()));
+                        match upload_local_artwork(&raw_bytes) {
+                            Ok(url) => {
+                                let mut g = shared_bg.lock().unwrap();
+                                if g.local_art_url_cache.len() > 256 {
+                                    g.local_art_url_cache.clear();
+                                }
+                                g.local_art_url_cache.insert(hash, url.clone());
+                                meta.artwork_url = Some(url);
+                                meta.art_source = Some("local".to_string());
+                            }
+                            Err(err) => {
+                                let mut g = shared_bg.lock().unwrap();
+                                g.log(format!("[Art] Local cover ({} B) upload failed ({err}) — trying metadata", raw_bytes.len()));
+                            }
+                        }
                     }
                 }
             }

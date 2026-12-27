@@ -897,7 +897,7 @@ fn extract_jellyfin_lan_artwork(cfg: &PlayersConfig) -> Option<Vec<u8>> {
             }
         }
         for item_id in candidate_ids {
-            let img_url = format!("{base}/Items/{item_id}/Images/Primary?maxWidth=512");
+            let img_url = format!("{base}/Items/{item_id}/Images/Primary?maxWidth=512&format=jpg");
             if let Ok(img_resp) = ureq::get(&img_url)
                 .set(
                     "Authorization",

@@ -83,7 +83,7 @@ fn strip_trailing_tags(s: &str) -> &str {
     &s[..cut]
 }
 
-/// Normalizes a music title/artist/album string for accurate fuzzy comparison:
+/// Normalizes a music title/artist/album string for accurate fuzzy comparison and clean API queries:
 /// strips parenthetical/bracketed tags and edition suffixes, folds accents,
 /// lowercases, and keeps only alphanumeric tokens.
 fn normalize_meta(s: &str) -> String {
@@ -112,6 +112,19 @@ fn normalize_meta(s: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Extracts the primary artist for clean search queries (e.g. "Nujabes/Cise Starr" -> "nujabes").
+fn primary_artist_query(artist: &str) -> String {
+    let mut head = artist;
+    for sep in ["/", ",", "&", ";"] {
+        if let Some((first, _)) = head.split_once(sep) {
+            if first.trim().len() >= 2 {
+                head = first;
+            }
+        }
+    }
+    normalize_meta(head)
+}
+
 fn token_overlap_ratio(a: &str, b: &str) -> f32 {
     let sa: HashSet<&str> = a.split_whitespace().collect();
     let sb: HashSet<&str> = b.split_whitespace().collect();
@@ -136,7 +149,10 @@ fn field_score(want: &str, got: &str) -> i32 {
     if !wc.is_empty() && wc == gc {
         return 45;
     }
-    if g.contains(&w) || w.contains(&g) || (!wc.is_empty() && !gc.is_empty() && (gc.contains(&wc) || wc.contains(&gc))) {
+    if g.contains(&w)
+        || w.contains(&g)
+        || (!wc.is_empty() && !gc.is_empty() && (gc.contains(&wc) || wc.contains(&gc)))
+    {
         return 35;
     }
     let ratio = token_overlap_ratio(&w, &g);
@@ -284,13 +300,15 @@ fn query_itunes(
 }
 
 fn query_itunes_album(want_artist: &str, want_album: &str) -> Option<EnrichedMeta> {
-    if want_album.trim().is_empty() {
+    let clean_album = normalize_meta(want_album);
+    if clean_album.is_empty() {
         return None;
     }
-    let term = if is_generic_artist(want_artist) {
-        want_album.to_string()
+    let clean_artist = primary_artist_query(want_artist);
+    let term = if is_generic_artist(want_artist) || clean_artist.is_empty() {
+        clean_album
     } else {
-        format!("{want_artist} {want_album}")
+        format!("{clean_artist} {clean_album}")
     };
     let url = format!(
         "https://itunes.apple.com/search?term={}&media=music&entity=album&limit=8",
@@ -332,10 +350,12 @@ fn query_itunes_album(want_artist: &str, want_album: &str) -> Option<EnrichedMet
 }
 
 fn query_deezer(want_artist: &str, want_title: &str, want_album: &str) -> Option<EnrichedMeta> {
-    let q = if is_generic_artist(want_artist) {
-        want_title.to_string()
+    let clean_title = normalize_meta(want_title);
+    let clean_artist = primary_artist_query(want_artist);
+    let q = if is_generic_artist(want_artist) || clean_artist.is_empty() {
+        clean_title
     } else {
-        format!("{want_artist} {want_title}")
+        format!("{clean_artist} {clean_title}")
     };
     let url = format!(
         "https://api.deezer.com/search?q={}&limit=10",
@@ -389,13 +409,15 @@ fn query_deezer(want_artist: &str, want_title: &str, want_album: &str) -> Option
 }
 
 fn query_deezer_album(want_artist: &str, want_album: &str) -> Option<EnrichedMeta> {
-    if want_album.trim().is_empty() {
+    let clean_album = normalize_meta(want_album);
+    if clean_album.is_empty() {
         return None;
     }
-    let q = if is_generic_artist(want_artist) {
-        want_album.to_string()
+    let clean_artist = primary_artist_query(want_artist);
+    let q = if is_generic_artist(want_artist) || clean_artist.is_empty() {
+        clean_album
     } else {
-        format!("{want_artist} {want_album}")
+        format!("{clean_artist} {clean_album}")
     };
     let url = format!(
         "https://api.deezer.com/search/album?q={}&limit=8",
@@ -438,7 +460,16 @@ fn query_deezer_album(want_artist: &str, want_album: &str) -> Option<EnrichedMet
 }
 
 fn query_musicbrainz(want_artist: &str, want_title: &str, want_album: &str) -> Option<EnrichedMeta> {
-    let q = format!("recording:\"{want_title}\" AND artist:\"{want_artist}\"");
+    let clean_title = normalize_meta(want_title);
+    let clean_artist = primary_artist_query(want_artist);
+    if clean_title.is_empty() {
+        return None;
+    }
+    let q = if clean_artist.is_empty() || is_generic_artist(want_artist) {
+        format!("recording:\"{clean_title}\"")
+    } else {
+        format!("recording:\"{clean_title}\" AND artist:\"{clean_artist}\"")
+    };
     let url = format!(
         "https://musicbrainz.org/ws/2/recording/?query={}&fmt=json&limit=5",
         percent_encode(&q)
@@ -488,7 +519,6 @@ fn query_musicbrainz(want_artist: &str, want_title: &str, want_album: &str) -> O
         if seen.len() > 3 {
             break;
         }
-        // Verify Cover Art Archive actually has front art (avoids Discord music-note 404s).
         let cover_url = format!("https://coverartarchive.org/release/{rel_id}/front-500");
         if ureq::head(&cover_url)
             .set("User-Agent", "ember-rpc/1.0")
@@ -514,17 +544,21 @@ pub fn fetch_free_metadata(
 ) -> EnrichedMeta {
     let mut meta = EnrichedMeta::default();
 
+    let clean_artist = primary_artist_query(artist);
+    let clean_title = normalize_meta(title);
+    let clean_album = normalize_meta(album);
+
     if cfg.use_itunes {
-        let with_album = [artist, title, album]
+        let with_album = [&clean_artist, &clean_title, &clean_album]
             .iter()
-            .filter(|s| !s.trim().is_empty())
-            .copied()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let artist_title = [artist, title]
+        let artist_title = [&clean_artist, &clean_title]
             .iter()
-            .filter(|s| !s.trim().is_empty())
-            .copied()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -549,8 +583,8 @@ pub fn fetch_free_metadata(
         }
     }
 
-    // Album-level fallback if the exact track title wasn't found (e.g. remixes, B-sides, OSTs)
-    if meta.artwork_url.is_none() && cfg.use_itunes && !album.trim().is_empty() {
+    // Album-level fallback if the exact track title wasn't found
+    if meta.artwork_url.is_none() && cfg.use_itunes && !clean_album.is_empty() {
         if let Some(found) = query_itunes_album(artist, album) {
             meta.artwork_url = found.artwork_url;
             meta.art_source = found.art_source;
@@ -560,7 +594,7 @@ pub fn fetch_free_metadata(
         }
     }
 
-    if meta.artwork_url.is_none() && cfg.use_deezer && !album.trim().is_empty() {
+    if meta.artwork_url.is_none() && cfg.use_deezer && !clean_album.is_empty() {
         if let Some(found) = query_deezer_album(artist, album) {
             meta.artwork_url = found.artwork_url;
             meta.art_source = found.art_source;
@@ -582,9 +616,9 @@ pub fn fetch_free_metadata(
 
 /// Prepares local/embedded image bytes for Discord (resizes to <= 512px JPEG when `image` is enabled,
 /// or keeps raw JPEG/PNG/WebP bytes in headless builds).
-fn prepare_upload_image(raw: &[u8]) -> Option<(Vec<u8>, &'static str, &'static str)> {
+fn prepare_upload_image(raw: &[u8]) -> Result<(Vec<u8>, &'static str, &'static str), String> {
     if raw.len() < 128 {
-        return None;
+        return Err(format!("image too small ({} B)", raw.len()));
     }
 
     #[cfg(feature = "gui")]
@@ -603,23 +637,29 @@ fn prepare_upload_image(raw: &[u8]) -> Option<(Vec<u8>, &'static str, &'static s
                 .is_ok()
                 && out.len() >= 128
             {
-                return Some((out, "cover.jpg", "image/jpeg"));
+                return Ok((out, "cover.jpg", "image/jpeg"));
             }
         }
     }
 
     if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some((raw.to_vec(), "cover.jpg", "image/jpeg"))
+        Ok((raw.to_vec(), "cover.jpg", "image/jpeg"))
     } else if raw.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some((raw.to_vec(), "cover.png", "image/png"))
+        Ok((raw.to_vec(), "cover.png", "image/png"))
     } else if raw.len() > 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
-        Some((raw.to_vec(), "cover.webp", "image/webp"))
+        Ok((raw.to_vec(), "cover.webp", "image/webp"))
     } else {
-        None
+        let head: String = raw
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Err(format!("unsupported image format ({head})"))
     }
 }
 
-fn upload_to_litterbox(data: &[u8], filename: &str, mime: &str) -> Option<String> {
+fn upload_to_litterbox(data: &[u8], filename: &str, mime: &str) -> Result<String, String> {
     let boundary = format!("----EmberArtBoundary{}", fnv1a_64(data));
     let mut body = Vec::with_capacity(data.len() + 512);
     body.extend_from_slice(
@@ -642,23 +682,101 @@ fn upload_to_litterbox(data: &[u8], filename: &str, mime: &str) -> Option<String
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let resp = ureq::post("https://litterbox.catbox.moe/resources/internals/api.php")
-        .set("User-Agent", "ember-rpc/1.0")
+        .set("User-Agent", "curl/8.7.1")
+        .set("Accept", "*/*")
         .set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
         )
         .timeout(Duration::from_secs(8))
         .send_bytes(&body)
-        .ok()?;
-    let url = resp.into_string().ok()?.trim().to_string();
+        .map_err(|e| format!("litterbox: {e}"))?;
+    let url = resp
+        .into_string()
+        .map_err(|e| format!("litterbox read: {e}"))?
+        .trim()
+        .to_string();
     if url.starts_with("https://") {
-        Some(url)
+        Ok(url)
     } else {
-        None
+        Err(format!("litterbox bad resp: {url}"))
     }
 }
 
-fn upload_to_0x0(data: &[u8], filename: &str, mime: &str) -> Option<String> {
+fn upload_to_tmpfiles(data: &[u8], filename: &str, mime: &str) -> Result<String, String> {
+    let boundary = format!("----EmberTmpBoundary{}", fnv1a_64(data));
+    let mut body = Vec::with_capacity(data.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = ureq::post("https://tmpfiles.org/api/v1/upload")
+        .set("User-Agent", "curl/8.7.1")
+        .set("Accept", "application/json")
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .timeout(Duration::from_secs(8))
+        .send_bytes(&body)
+        .map_err(|e| format!("tmpfiles: {e}"))?;
+    let json = resp
+        .into_json::<Value>()
+        .map_err(|e| format!("tmpfiles json: {e}"))?;
+    let raw_url = json
+        .pointer("/data/url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "tmpfiles: missing data.url".to_string())?;
+    let direct = raw_url
+        .replace("http://tmpfiles.org/", "https://tmpfiles.org/dl/")
+        .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/");
+    if direct.starts_with("https://tmpfiles.org/dl/") {
+        Ok(direct)
+    } else {
+        Err(format!("tmpfiles bad url: {raw_url}"))
+    }
+}
+
+fn upload_to_uguu(data: &[u8], filename: &str, mime: &str) -> Result<String, String> {
+    let boundary = format!("----EmberUguuBoundary{}", fnv1a_64(data));
+    let mut body = Vec::with_capacity(data.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = ureq::post("https://uguu.se/upload?output=text")
+        .set("User-Agent", "curl/8.7.1")
+        .set("Accept", "*/*")
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .timeout(Duration::from_secs(8))
+        .send_bytes(&body)
+        .map_err(|e| format!("uguu: {e}"))?;
+    let url = resp
+        .into_string()
+        .map_err(|e| format!("uguu read: {e}"))?
+        .trim()
+        .to_string();
+    if url.starts_with("https://") {
+        Ok(url)
+    } else {
+        Err(format!("uguu bad resp: {url}"))
+    }
+}
+
+fn upload_to_0x0(data: &[u8], filename: &str, mime: &str) -> Result<String, String> {
     let boundary = format!("----Ember0x0Boundary{}", fnv1a_64(data));
     let mut body = Vec::with_capacity(data.len() + 256);
     body.extend_from_slice(
@@ -671,25 +789,47 @@ fn upload_to_0x0(data: &[u8], filename: &str, mime: &str) -> Option<String> {
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let resp = ureq::post("https://0x0.st")
-        .set("User-Agent", "ember-rpc/1.0")
+        .set("User-Agent", "curl/8.7.1")
+        .set("Accept", "*/*")
         .set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
         )
         .timeout(Duration::from_secs(8))
         .send_bytes(&body)
-        .ok()?;
-    let url = resp.into_string().ok()?.trim().to_string();
+        .map_err(|e| format!("0x0: {e}"))?;
+    let url = resp
+        .into_string()
+        .map_err(|e| format!("0x0 read: {e}"))?
+        .trim()
+        .to_string();
     if url.starts_with("https://") {
-        Some(url)
+        Ok(url)
     } else {
-        None
+        Err(format!("0x0 bad resp: {url}"))
     }
 }
 
 /// Uploads local/embedded album art to a temporary anonymous HTTPS host
-/// (Litterbox 24h, falling back to 0x0.st) so Discord Rich Presence can display it.
-pub fn upload_local_artwork(raw_bytes: &[u8]) -> Option<String> {
+/// (Litterbox -> tmpfiles.org -> uguu.se -> 0x0.st) so Discord Rich Presence can display it.
+pub fn upload_local_artwork(raw_bytes: &[u8]) -> Result<String, String> {
     let (data, filename, mime) = prepare_upload_image(raw_bytes)?;
-    upload_to_litterbox(&data, filename, mime).or_else(|| upload_to_0x0(&data, filename, mime))
+    let mut errs = Vec::new();
+    match upload_to_litterbox(&data, filename, mime) {
+        Ok(u) => return Ok(u),
+        Err(e) => errs.push(e),
+    }
+    match upload_to_tmpfiles(&data, filename, mime) {
+        Ok(u) => return Ok(u),
+        Err(e) => errs.push(e),
+    }
+    match upload_to_uguu(&data, filename, mime) {
+        Ok(u) => return Ok(u),
+        Err(e) => errs.push(e),
+    }
+    match upload_to_0x0(&data, filename, mime) {
+        Ok(u) => return Ok(u),
+        Err(e) => errs.push(e),
+    }
+    Err(errs.join(" | "))
 }
