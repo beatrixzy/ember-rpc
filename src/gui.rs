@@ -150,6 +150,13 @@ mod macos_window {
                 let msg1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                     std::mem::transmute(objc_msgSend as *const ());
                 msg1(app, hide_sel, std::ptr::null_mut());
+
+                // NSApplicationActivationPolicyAccessory (1) removes Ember from the Dock
+                // while keeping its menu bar icon active.
+                let policy_sel = sel_registerName(c"setActivationPolicy:".as_ptr());
+                let msg_policy: extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let _ = msg_policy(app, policy_sel, 1);
             }
         }
     }
@@ -162,6 +169,12 @@ mod macos_window {
                 std::mem::transmute(objc_msgSend as *const ());
             let app = msg0(cls, shared_sel);
             if !app.is_null() {
+                // NSApplicationActivationPolicyRegular (0) restores the Dock icon.
+                let policy_sel = sel_registerName(c"setActivationPolicy:".as_ptr());
+                let msg_policy: extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let _ = msg_policy(app, policy_sel, 0);
+
                 let unhide_sel = sel_registerName(c"unhide:".as_ptr());
                 let msg1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                     std::mem::transmute(objc_msgSend as *const ());
@@ -942,7 +955,7 @@ impl PhoenixGuiApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.draft.headless, "Start Minimized to Tray");
+                    ui.checkbox(&mut self.draft.headless, "Minimize to Tray");
                     let jf_connected = !self.draft.players.jellyfin.api_key.trim().is_empty();
                     let jf_btn_label = if jf_connected {
                         "Jellyfin: Connected (Edit)"
@@ -1034,6 +1047,7 @@ impl eframe::App for PhoenixGuiApp {
         // unless the user explicitly clicked "Quit" or no tray icon is available.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close.load(Ordering::SeqCst)
+            && self.draft.headless
             && self._tray.is_some()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
