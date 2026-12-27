@@ -46,17 +46,14 @@ fn main() -> ExitCode {
     let poll_ms = ((cfg.poll_interval_sec.max(0.5)) * 1000.0) as u64;
 
     let gui_compiled = cfg!(feature = "gui");
-    let headless = if !gui_compiled {
-        true
-    } else if !cfg.discord.has_valid_client_id() {
-        false
-    } else if force_headless {
-        true
-    } else if force_gui {
-        false
-    } else {
-        cfg.headless
-    };
+    // Pure CLI headless only when built without `gui` or explicitly passed `--headless`.
+    // When `cfg.headless` ("Start Minimized to Tray") is enabled in GUI builds, launch hidden to the system tray
+    // so the user can always open or quit Ember from the menu bar / tray icon.
+    let cli_headless = !gui_compiled || (force_headless && cfg.discord.has_valid_client_id());
+    #[cfg(feature = "gui")]
+    let start_minimized = cfg.headless && !force_gui && cfg.discord.has_valid_client_id();
+    #[cfg(not(feature = "gui"))]
+    let _ = force_gui;
 
     let shared = Arc::new(Mutex::new(RpcCore::new(cfg, Some(config_path))));
     let running = Arc::new(AtomicBool::new(true));
@@ -66,7 +63,7 @@ fn main() -> ExitCode {
         r_sig.store(false, Ordering::SeqCst);
     });
 
-    if headless {
+    if cli_headless {
         {
             let mut core = shared.lock().unwrap();
             core.log(format!(
@@ -101,7 +98,7 @@ fn main() -> ExitCode {
             }
         });
 
-        let res = gui::run_native_gui(Arc::clone(&shared), Arc::clone(&running));
+        let res = gui::run_native_gui(Arc::clone(&shared), Arc::clone(&running), start_minimized);
         running.store(false, Ordering::SeqCst);
         let _ = bg_handle.join();
 
