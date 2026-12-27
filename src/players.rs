@@ -1,0 +1,641 @@
+use crate::config::PlayersConfig;
+use crate::models::{parse_filename_artist_title, TrackInfo};
+use serde_json::Value;
+use std::net::IpAddr;
+use std::process::Command;
+use std::time::Duration;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Creates a Command that NEVER flashes a console window on Windows.
+fn silent_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn is_public_http_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").to_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".local") || host.ends_with(".lan") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => !(v4.is_private() || v4.is_loopback() || v4.is_link_local()),
+            IpAddr::V6(v6) => !v6.is_loopback(),
+        };
+    }
+    host.contains('.')
+}
+
+pub fn parse_apple_music_output(stdout: &str) -> Option<TrackInfo> {
+    let raw = stdout.trim();
+    if raw.is_empty() || raw == "paused" {
+        return None;
+    }
+    let parts: Vec<&str> = raw.split('\x1f').collect();
+    if parts.len() < 6 || parts[0] != "playing" {
+        return None;
+    }
+    let mut title = parts[1].trim().to_string();
+    let mut artist = parts[2].trim().to_string();
+    let album = parts[3].trim().to_string();
+    let duration = parts[4].trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+    let position = parts[5].trim().parse::<f64>().ok().filter(|v| *v >= 0.0);
+
+    if title.is_empty() {
+        return None;
+    }
+    if artist.is_empty() {
+        let (a, t) = parse_filename_artist_title(&title);
+        if !a.is_empty() {
+            artist = a;
+            title = t;
+        }
+    }
+    Some(TrackInfo {
+        title,
+        artist: if artist.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            artist
+        },
+        album,
+        duration_sec: duration,
+        position_sec: position,
+        is_playing: true,
+        source: "Apple Music".to_string(),
+        artwork_url: None,
+        track_url: None,
+    })
+}
+
+pub fn poll_apple_music() -> Option<TrackInfo> {
+    if !cfg!(all(target_os = "macos", feature = "player-apple-music")) {
+        return None;
+    }
+    let running = silent_command("pgrep")
+        .args(["-x", "Music"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !running {
+        return None;
+    }
+    let script = r#"
+tell application "Music"
+    if player state is playing then
+        set t to current track
+        set tName to ""
+        set tArtist to ""
+        set tAlbum to ""
+        set tDur to 0
+        set tPos to 0
+        try
+            set tName to name of t
+        end try
+        try
+            set tArtist to artist of t
+        end try
+        try
+            set tAlbum to album of t
+        end try
+        try
+            set tDur to duration of t
+        end try
+        try
+            set tPos to player position
+        end try
+        set sep to character id 31
+        return "playing" & sep & tName & sep & tArtist & sep & tAlbum & sep & (tDur as text) & sep & (tPos as text)
+    else
+        return "paused"
+    end if
+end tell
+"#;
+    let out = silent_command("osascript").args(["-e", script]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_apple_music_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_vlc_http_status(data: &Value) -> Option<TrackInfo> {
+    if data.get("state").and_then(Value::as_str) != Some("playing") {
+        return None;
+    }
+    let meta = data.pointer("/information/category/meta");
+    let mut title = meta
+        .and_then(|m| m.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut artist = meta
+        .and_then(|m| m.get("artist"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let album = meta
+        .and_then(|m| m.get("album"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let filename = meta
+        .and_then(|m| m.get("filename"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    if title.is_empty() && !filename.is_empty() {
+        let (a, t) = parse_filename_artist_title(filename);
+        if artist.is_empty() {
+            artist = a;
+        }
+        title = t;
+    } else if !title.is_empty() && artist.is_empty() {
+        let (a, t) = parse_filename_artist_title(&title);
+        if !a.is_empty() {
+            artist = a;
+            title = t;
+        }
+    }
+    if title.is_empty() {
+        return None;
+    }
+    let duration = data.get("length").and_then(Value::as_f64).filter(|v| *v > 0.0);
+    let position = data.get("time").and_then(Value::as_f64).filter(|v| *v >= 0.0);
+    Some(TrackInfo {
+        title,
+        artist: if artist.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            artist
+        },
+        album,
+        duration_sec: duration,
+        position_sec: position,
+        is_playing: true,
+        source: "VLC".to_string(),
+        artwork_url: None,
+        track_url: None,
+    })
+}
+
+pub fn poll_vlc(host: &str, port: u16, password: &str) -> Option<TrackInfo> {
+    if !cfg!(feature = "player-vlc") {
+        return None;
+    }
+    if !password.is_empty() {
+        let url = format!("http://{host}:{port}/requests/status.json");
+        let auth = format!("Basic {}", base64_encode(format!(":{password}").as_bytes()));
+        if let Ok(resp) = ureq::get(&url)
+            .set("Authorization", &auth)
+            .timeout(Duration::from_millis(1200))
+            .call()
+        {
+            if let Ok(data) = resp.into_json::<Value>() {
+                if let Some(track) = parse_vlc_http_status(&data) {
+                    return Some(track);
+                }
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let running = silent_command("pgrep")
+            .args(["-x", "VLC"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !running {
+            return None;
+        }
+        let script = r#"
+tell application "VLC"
+    if playing then
+        set sep to character id 31
+        return "playing" & sep & (name of current item) & sep & ((duration of current item) as text) & sep & ((current time) as text)
+    else
+        return "paused"
+    end if
+end tell
+"#;
+        let out = silent_command("osascript").args(["-e", script]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = raw.trim().split('\x1f').collect();
+        if parts.len() >= 4 && parts[0] == "playing" {
+            let (a, t) = parse_filename_artist_title(parts[1]);
+            let title = if t.is_empty() {
+                parts[1].trim().to_string()
+            } else {
+                t
+            };
+            if !title.is_empty() {
+                return Some(TrackInfo {
+                    title,
+                    artist: if a.is_empty() {
+                        "Unknown Artist".to_string()
+                    } else {
+                        a
+                    },
+                    album: String::new(),
+                    duration_sec: parts[2].trim().parse::<f64>().ok().filter(|v| *v > 0.0),
+                    position_sec: parts[3].trim().parse::<f64>().ok().filter(|v| *v >= 0.0),
+                    is_playing: true,
+                    source: "VLC".to_string(),
+                    artwork_url: None,
+                    track_url: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_jellyfin_sessions(
+    sessions: &[Value],
+    server_url: &str,
+    username: &str,
+    device_name: &str,
+) -> Option<TrackInfo> {
+    let base = server_url.trim_end_matches('/');
+    let want_user = username.trim().to_lowercase();
+    let want_dev = device_name.trim().to_lowercase();
+
+    for session in sessions {
+        if !want_user.is_empty() {
+            let u = session
+                .get("UserName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if u != want_user {
+                continue;
+            }
+        }
+        if !want_dev.is_empty() {
+            let d = session
+                .get("DeviceName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if !d.contains(&want_dev) {
+                continue;
+            }
+        }
+        let item = match session.get("NowPlayingItem") {
+            Some(i) if i.get("Type").and_then(Value::as_str) == Some("Audio") => i,
+            _ => continue,
+        };
+        if session
+            .pointer("/PlayState/IsPaused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let title = item
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let artists: Vec<&str> = item
+            .get("Artists")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let artist = if !artists.is_empty() {
+            artists.join(", ")
+        } else {
+            item.get("AlbumArtist")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown Artist")
+                .trim()
+                .to_string()
+        };
+        let album = item
+            .get("Album")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let duration = item
+            .get("RunTimeTicks")
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0)
+            .map(|t| t / 10_000_000.0);
+        let position = session
+            .pointer("/PlayState/PositionTicks")
+            .and_then(Value::as_f64)
+            .filter(|v| *v >= 0.0)
+            .map(|t| t / 10_000_000.0);
+
+        let artwork_url = if is_public_http_url(base) {
+            item.get("AlbumId")
+                .or_else(|| item.get("Id"))
+                .and_then(Value::as_str)
+                .map(|id| format!("{base}/Items/{id}/Images/Primary?maxWidth=512"))
+        } else {
+            None
+        };
+
+        let client = session
+            .get("Client")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let source = if !client.is_empty() && !client.to_lowercase().contains("jellyfin") {
+            format!("Jellyfin ({client})")
+        } else {
+            "Jellyfin".to_string()
+        };
+
+        return Some(TrackInfo {
+            title,
+            artist,
+            album,
+            duration_sec: duration,
+            position_sec: position,
+            is_playing: true,
+            source,
+            artwork_url,
+            track_url: None,
+        });
+    }
+    None
+}
+
+pub fn poll_jellyfin(
+    server_url: &str,
+    api_key: &str,
+    username: &str,
+    device_name: &str,
+) -> Option<TrackInfo> {
+    if !cfg!(feature = "player-jellyfin")
+        || server_url.trim().is_empty()
+        || api_key.trim().is_empty()
+    {
+        return None;
+    }
+    let url = format!("{}/Sessions", server_url.trim_end_matches('/'));
+    let resp = ureq::get(&url)
+        .set("Authorization", &format!("MediaBrowser Token=\"{api_key}\""))
+        .set("X-Emby-Token", api_key)
+        .timeout(Duration::from_secs(2))
+        .call()
+        .ok()?;
+    let data: Value = resp.into_json().ok()?;
+    parse_jellyfin_sessions(data.as_array()?, server_url, username, device_name)
+}
+
+pub fn poll_windows_smtc(ignored_apps: &[String]) -> Option<TrackInfo> {
+    if !cfg!(all(target_os = "windows", feature = "player-windows-smtc")) {
+        return None;
+    }
+    let ps = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime] | Out-Null
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$session = $mgr.GetCurrentSession()
+if ($null -eq $session) { exit 0 }
+$info = $session.GetPlaybackInfo()
+$media = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+$tl = $session.GetTimelineProperties()
+[PSCustomObject]@{
+    status = $info.PlaybackStatus.ToString()
+    app_id = $session.SourceAppUserModelId
+    title = $media.Title
+    artist = $media.Artist
+    album = $media.AlbumTitle
+    duration_sec = if ($tl.EndTime.TotalSeconds -gt 0) { [math]::Round($tl.EndTime.TotalSeconds, 2) } else { $null }
+    position_sec = if ($tl.Position.TotalSeconds -ge 0) { [math]::Round($tl.Position.TotalSeconds, 2) } else { $null }
+} | ConvertTo-Json -Compress
+"#;
+    // Uses CREATE_NO_WINDOW via silent_command so no PowerShell console ever flashes!
+    let out = silent_command("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .output()
+        .or_else(|_| {
+            silent_command("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                .output()
+        })
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&out.stdout).ok()?;
+    if data.get("status").and_then(Value::as_str) != Some("Playing") {
+        return None;
+    }
+    let app_id = data.get("app_id").and_then(Value::as_str).unwrap_or("");
+    let low = app_id.to_lowercase();
+    if ignored_apps.iter().any(|ign| low.contains(&ign.to_lowercase())) {
+        return None;
+    }
+    let title = data.get("title").and_then(Value::as_str)?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let source = if low.contains("applemusic") {
+        "Apple Music"
+    } else if low.contains("vlc") {
+        "VLC"
+    } else if low.contains("jellyfin") || low.contains("feishin") {
+        "Jellyfin"
+    } else if low.contains("foobar") {
+        "foobar2000"
+    } else if low.contains("musicbee") {
+        "MusicBee"
+    } else {
+        "Windows Media"
+    };
+    Some(TrackInfo {
+        title,
+        artist: data
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown Artist")
+            .trim()
+            .to_string(),
+        album: data
+            .get("album")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        duration_sec: data.get("duration_sec").and_then(Value::as_f64),
+        position_sec: data.get("position_sec").and_then(Value::as_f64),
+        is_playing: true,
+        source: source.to_string(),
+        artwork_url: None,
+        track_url: None,
+    })
+}
+
+pub fn poll_linux_mpris(ignored_players: &[String]) -> Option<TrackInfo> {
+    if !cfg!(all(target_os = "linux", feature = "player-linux-mpris")) {
+        return None;
+    }
+    let mut cmd = silent_command("playerctl");
+    if !ignored_players.is_empty() {
+        cmd.arg(format!("--ignore-player={}", ignored_players.join(",")));
+    }
+    cmd.args([
+        "metadata",
+        "--format",
+        "{{status}}\x1f{{playerName}}\x1f{{title}}\x1f{{artist}}\x1f{{album}}\x1f{{mpris:length}}\x1f{{position}}",
+    ]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = raw.trim().split('\x1f').collect();
+    if parts.len() < 7 || !parts[0].eq_ignore_ascii_case("playing") {
+        return None;
+    }
+    let title = parts[2].trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    Some(TrackInfo {
+        title,
+        artist: if parts[3].trim().is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            parts[3].trim().to_string()
+        },
+        album: parts[4].trim().to_string(),
+        duration_sec: parts[5].trim().parse::<f64>().ok().map(|v| v / 1_000_000.0),
+        position_sec: parts[6].trim().parse::<f64>().ok().map(|v| v / 1_000_000.0),
+        is_playing: true,
+        source: parts[1].trim().to_string(),
+        artwork_url: None,
+        track_url: None,
+    })
+}
+
+pub fn poll_listenbrainz(username: &str) -> Option<TrackInfo> {
+    if !cfg!(feature = "player-listenbrainz") {
+        return None;
+    }
+    let u = username.trim();
+    if u.is_empty() {
+        return None;
+    }
+    let url = format!("https://api.listenbrainz.org/1/user/{u}/playing-now");
+    let resp = ureq::get(&url).timeout(Duration::from_secs(3)).call().ok()?;
+    let data: Value = resp.into_json().ok()?;
+    let meta = data.pointer("/payload/listens/0/track_metadata")?;
+    let title = meta.get("track_name").and_then(Value::as_str)?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    Some(TrackInfo {
+        title,
+        artist: meta
+            .get("artist_name")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown Artist")
+            .trim()
+            .to_string(),
+        album: meta
+            .get("release_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        duration_sec: meta
+            .pointer("/additional_info/duration_ms")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0),
+        position_sec: None,
+        is_playing: true,
+        source: "ListenBrainz".to_string(),
+        artwork_url: None,
+        track_url: None,
+    })
+}
+
+pub fn poll_source(name: &str, cfg: &PlayersConfig) -> Option<TrackInfo> {
+    match name {
+        "apple_music" if cfg.apple_music.enabled => poll_apple_music(),
+        "vlc" if cfg.vlc.enabled => poll_vlc(&cfg.vlc.host, cfg.vlc.port, &cfg.vlc.password),
+        "jellyfin" if cfg.jellyfin.enabled => poll_jellyfin(
+            &cfg.jellyfin.server_url,
+            &cfg.jellyfin.api_key,
+            &cfg.jellyfin.username,
+            &cfg.jellyfin.device_name,
+        ),
+        "windows_smtc" if cfg.windows_smtc.enabled => {
+            poll_windows_smtc(&cfg.windows_smtc.ignored_apps)
+        }
+        "linux_mpris" if cfg.linux_mpris.enabled => {
+            poll_linux_mpris(&cfg.linux_mpris.ignored_players)
+        }
+        "listenbrainz" if cfg.listenbrainz.enabled => {
+            poll_listenbrainz(&cfg.listenbrainz.username)
+        }
+        _ => None,
+    }
+}

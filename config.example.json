@@ -1,0 +1,62 @@
+{
+  "headless": false,
+  "discord": {
+    "client_id": "",
+    "status_display_type": 1,
+    "fallback_large_image": "",
+    "show_source_in_large_text": true,
+    "show_buttons": true,
+    "button_label": "View Track",
+    "pipe_index": null
+  },
+  "artwork": {
+    "use_itunes": true,
+    "use_deezer": true,
+    "use_musicbrainz": true
+  },
+  "players": {
+    "priority": [
+      "apple_music",
+      "jellyfin",
+      "vlc",
+      "windows_smtc",
+      "linux_mpris",
+      "listenbrainz"
+    ],
+    "apple_music": {
+      "enabled": true
+    },
+    "vlc": {
+      "enabled": true,
+      "host": "127.0.0.1",
+      "port": 8080,
+      "password": ""
+    },
+    "jellyfin": {
+      "enabled": false,
+      "server_url": "http://192.168.1.100:8096",
+      "api_key": "",
+      "username": "",
+      "device_name": ""
+    },
+    "windows_smtc": {
+      "enabled": true,
+      "ignored_apps": [
+        "spotify"
+      ]
+    },
+    "linux_mpris": {
+      "enabled": true,
+      "ignored_players": [
+        "spotify"
+      ]
+    },
+    "listenbrainz": {
+      "enabled": false,
+      "username": ""
+    }
+  },
+  "poll_interval_sec": 1.0,
+  "resync_interval_sec": 15.0,
+  "clear_after_idle_sec": 10.0
+}

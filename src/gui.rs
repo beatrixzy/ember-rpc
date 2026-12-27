@@ -1,0 +1,553 @@
+use crate::app::RpcCore;
+use crate::config::{save_config, AppConfig};
+use eframe::egui;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const DISCORD_DEV_PORTAL_URL: &str = "https://discord.com/developers/applications";
+
+const BG: egui::Color32 = egui::Color32::from_rgb(17, 18, 20);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(30, 31, 34);
+const PANEL_2: egui::Color32 = egui::Color32::from_rgb(43, 45, 49);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(49, 51, 56);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(242, 243, 245);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(148, 155, 164);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(88, 101, 242);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(35, 165, 90);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(240, 178, 50);
+
+struct DecodedArt {
+    url: String,
+    size: [usize; 2],
+    rgba: Vec<u8>,
+}
+
+pub struct PhoenixGuiApp {
+    shared: Arc<Mutex<RpcCore>>,
+    running: Arc<AtomicBool>,
+    draft: AppConfig,
+    setup_mode: bool,
+    setup_error: Option<String>,
+    save_banner: Option<String>,
+    show_advanced: bool,
+    loaded_art_url: Option<String>,
+    pending_art: Arc<Mutex<Option<DecodedArt>>>,
+    art_texture: Option<egui::TextureHandle>,
+}
+
+impl PhoenixGuiApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Arc<Mutex<RpcCore>>,
+        running: Arc<AtomicBool>,
+    ) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG;
+        visuals.window_fill = BG;
+        visuals.widgets.noninteractive.bg_fill = PANEL;
+        visuals.widgets.inactive.bg_fill = PANEL_2;
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(56, 58, 64);
+        visuals.selection.bg_fill = ACCENT;
+        cc.egui_ctx.set_visuals(visuals);
+
+        let draft = {
+            let core = shared.lock().unwrap();
+            core.config.clone()
+        };
+        let setup_mode = !draft.discord.has_valid_client_id();
+
+        Self {
+            shared,
+            running,
+            draft,
+            setup_mode,
+            setup_error: None,
+            save_banner: None,
+            show_advanced: false,
+            loaded_art_url: None,
+            pending_art: Arc::new(Mutex::new(None)),
+            art_texture: None,
+        }
+    }
+
+    fn apply_draft(&mut self) {
+        let mut core = self.shared.lock().unwrap();
+        core.config = self.draft.clone();
+        if let Some(ref path) = core.config_path {
+            let _ = save_config(path, &core.config);
+        }
+        core.ipc.close();
+        core.ipc = crate::discord_ipc::DiscordIPCClient::new(
+            core.config.discord.client_id.clone(),
+            core.config.discord.pipe_index,
+        );
+        core.presence_active = false;
+        core.force_resync = true;
+        core.log("[Settings] Saved and applied.");
+        self.save_banner = Some("Saved!".to_string());
+    }
+
+    fn maybe_fetch_artwork_texture(&mut self, ctx: &egui::Context, url: Option<&str>) {
+        // Upload finished background decode if ready
+        if let Some(decoded) = self.pending_art.lock().unwrap().take() {
+            let img = egui::ColorImage::from_rgba_unmultiplied(decoded.size, &decoded.rgba);
+            self.art_texture = Some(ctx.load_texture(
+                "album_art",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+            self.loaded_art_url = Some(decoded.url);
+        }
+
+        let Some(target_url) = url else {
+            self.art_texture = None;
+            self.loaded_art_url = None;
+            return;
+        };
+
+        if self.loaded_art_url.as_deref() == Some(target_url) {
+            return;
+        }
+        self.loaded_art_url = Some(target_url.to_string());
+
+        let url_owned = target_url.to_string();
+        let slot = Arc::clone(&self.pending_art);
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(resp) = ureq::get(&url_owned)
+                .set("User-Agent", "ember-rpc/0.3")
+                .timeout(Duration::from_secs(4))
+                .call()
+            {
+                let mut bytes = Vec::new();
+                if resp.into_reader().take(4 * 1024 * 1024).read_to_end(&mut bytes).is_ok() {
+                    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                        let thumb = dyn_img.thumbnail(192, 192).to_rgba8();
+                        let size = [thumb.width() as usize, thumb.height() as usize];
+                        *slot.lock().unwrap() = Some(DecodedArt {
+                            url: url_owned,
+                            size,
+                            rgba: thumb.into_raw(),
+                        });
+                        ctx_clone.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn render_setup_screen(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(16.0);
+        egui::Frame::none()
+            .fill(PANEL)
+            .rounding(12.0)
+            .inner_margin(20.0)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Welcome to Ember")
+                        .size(20.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "To show your local music on Discord Phoenix, paste a free Discord Application ID below. \
+                         No Last.fm Pro account or API keys are needed.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+
+                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new("Discord Application ID")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.discord.client_id)
+                        .hint_text("e.g. 1234567890123456789")
+                        .desired_width(f32::INFINITY),
+                );
+
+                if let Some(ref err) = self.setup_error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(err).size(12.0).color(AMBER));
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let save_clicked = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Save & Start").strong().color(TEXT),
+                            )
+                            .fill(ACCENT)
+                            .min_size(egui::vec2(120.0, 34.0)),
+                        )
+                        .clicked();
+
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    if save_clicked || enter_pressed {
+                        self.draft.discord.client_id = self.draft.discord.client_id.trim().to_string();
+                        if self.draft.discord.has_valid_client_id() {
+                            self.setup_error = None;
+                            self.setup_mode = false;
+                            self.apply_draft();
+                        } else {
+                            self.setup_error = Some(
+                                "Please enter a numeric Discord Application ID (copy it from General Information)."
+                                    .to_string(),
+                            );
+                        }
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new("Don't have one? Open Discord Developer Portal")
+                                .fill(PANEL_2)
+                                .min_size(egui::vec2(260.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        let _ = open::that(DISCORD_DEV_PORTAL_URL);
+                    }
+                });
+
+                ui.add_space(16.0);
+                egui::Frame::none()
+                    .fill(PANEL_2)
+                    .rounding(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Quick 20-second setup:").strong().color(TEXT));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("1. Click 'Open Discord Developer Portal' above and click 'New Application'.").size(12.0).color(MUTED));
+                        ui.label(egui::RichText::new("2. Name it what you want Discord to show (e.g. 'Music' or 'Apple Music').").size(12.0).color(MUTED));
+                        ui.label(egui::RichText::new("3. Copy the numeric Application ID from General Information and paste it here.").size(12.0).color(MUTED));
+                    });
+            });
+    }
+
+    fn render_main_dashboard(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let (connected, user, track, logs) = {
+            let mut core = self.shared.lock().unwrap();
+            let c = core.ipc.is_connected();
+            (
+                c,
+                core.ipc.connected_user.clone(),
+                core.current_track.clone(),
+                core.logs.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        self.maybe_fetch_artwork_texture(ctx, track.as_ref().and_then(|t| t.artwork_url.as_deref()));
+
+        // Header bar
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Ember")
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Re-sync").clicked() {
+                    self.shared.lock().unwrap().force_reconnect();
+                }
+                let (dot_color, status_text) = if connected {
+                    let label = match user {
+                        Some(u) => format!("Phoenix Connected ({u})"),
+                        None => "Phoenix Connected".to_string(),
+                    };
+                    (GREEN, label)
+                } else {
+                    (AMBER, "Waiting for Discord Phoenix…".to_string())
+                };
+                egui::Frame::none()
+                    .fill(PANEL_2)
+                    .rounding(99.0)
+                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, dot_color);
+                            ui.label(egui::RichText::new(status_text).size(12.0).color(TEXT));
+                        });
+                    });
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Now Playing card
+        egui::Frame::none()
+            .fill(PANEL)
+            .rounding(12.0)
+            .inner_margin(14.0)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(ref tex) = self.art_texture {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::vec2(88.0, 88.0))
+                                .rounding(8.0),
+                        );
+                    } else {
+                        egui::Frame::none()
+                            .fill(PANEL_2)
+                            .rounding(8.0)
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(88.0, 88.0),
+                                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                    |ui| {
+                                        ui.label(egui::RichText::new("♪").size(30.0).color(MUTED));
+                                    },
+                                );
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        if let Some(ref t) = track {
+                            ui.label(egui::RichText::new(&t.title).size(16.0).strong().color(TEXT));
+                            ui.label(egui::RichText::new(&t.artist).size(13.5).color(MUTED));
+                            let sub = if t.album.is_empty() {
+                                format!("via {}", t.source)
+                            } else {
+                                format!("{} • via {}", t.album, t.source)
+                            };
+                            ui.label(egui::RichText::new(sub).size(12.0).color(MUTED));
+                            ui.add_space(8.0);
+                            let frac = match (t.position_sec, t.duration_sec) {
+                                (Some(p), Some(d)) if d > 0.0 => (p / d).clamp(0.0, 1.0) as f32,
+                                _ => 0.0,
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_height(6.0)
+                                    .fill(ACCENT),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Nothing playing")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Play a song in Apple Music, VLC, Jellyfin, or any local player",
+                                )
+                                .size(13.0)
+                                .color(MUTED),
+                            );
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // Settings card
+        egui::Frame::none()
+            .fill(PANEL)
+            .rounding(12.0)
+            .inner_margin(14.0)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("SETTINGS").size(11.0).strong().color(MUTED));
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("App ID:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft.discord.client_id)
+                            .desired_width(190.0),
+                    );
+                    if ui.button("Dev Portal").clicked() {
+                        let _ = open::that(DISCORD_DEV_PORTAL_URL);
+                    }
+                    let current_label = match self.draft.discord.status_display_type {
+                        0 => "Sidebar: App",
+                        2 => "Sidebar: Track",
+                        _ => "Sidebar: Artist",
+                    };
+                    egui::ComboBox::from_id_salt("display_type")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.draft.discord.status_display_type,
+                                0,
+                                "Sidebar: App Name",
+                            );
+                            ui.selectable_value(
+                                &mut self.draft.discord.status_display_type,
+                                1,
+                                "Sidebar: Artist",
+                            );
+                            ui.selectable_value(
+                                &mut self.draft.discord.status_display_type,
+                                2,
+                                "Sidebar: Track",
+                            );
+                        });
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.draft.players.apple_music.enabled, "Apple Music");
+                    ui.checkbox(&mut self.draft.players.vlc.enabled, "VLC");
+                    ui.checkbox(&mut self.draft.players.jellyfin.enabled, "Jellyfin");
+                    ui.checkbox(&mut self.draft.players.windows_smtc.enabled, "Windows SMTC");
+                    ui.checkbox(&mut self.draft.players.linux_mpris.enabled, "Linux MPRIS");
+                    ui.checkbox(&mut self.draft.players.listenbrainz.enabled, "ListenBrainz");
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.draft.headless, "Start Headless Next Launch");
+                    ui.checkbox(&mut self.show_advanced, "Jellyfin / VLC / ListenBrainz Details");
+                });
+
+                if self.show_advanced {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(PANEL_2)
+                        .rounding(8.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Jellyfin URL:");
+                                ui.text_edit_singleline(&mut self.draft.players.jellyfin.server_url);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Jellyfin API Key:");
+                                ui.text_edit_singleline(&mut self.draft.players.jellyfin.api_key);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Jellyfin User:");
+                                ui.text_edit_singleline(&mut self.draft.players.jellyfin.username);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("VLC HTTP Password:");
+                                ui.text_edit_singleline(&mut self.draft.players.vlc.password);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("ListenBrainz User:");
+                                ui.text_edit_singleline(&mut self.draft.players.listenbrainz.username);
+                            });
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Save & Apply").strong().color(TEXT),
+                            )
+                            .fill(ACCENT),
+                        )
+                        .clicked()
+                    {
+                        self.apply_draft();
+                    }
+                    if let Some(ref msg) = self.save_banner {
+                        ui.label(egui::RichText::new(msg).size(12.0).color(GREEN));
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // Activity log card
+        egui::Frame::none()
+            .fill(PANEL)
+            .rounding(12.0)
+            .inner_margin(12.0)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("ACTIVITY LOG").size(11.0).strong().color(MUTED));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(130.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if logs.is_empty() {
+                            ui.label(egui::RichText::new("Waiting for events…").monospace().size(11.5).color(MUTED));
+                        } else {
+                            for line in &logs {
+                                ui.label(egui::RichText::new(line).monospace().size(11.5).color(MUTED));
+                            }
+                        }
+                    });
+            });
+    }
+}
+
+impl eframe::App for PhoenixGuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.setup_mode {
+                    self.render_setup_screen(ui);
+                } else {
+                    self.render_main_dashboard(ctx, ui);
+                }
+            });
+        });
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.running.store(false, Ordering::SeqCst);
+        let mut core = self.shared.lock().unwrap();
+        core.ipc.clear_activity();
+        core.ipc.close();
+    }
+}
+
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon_256.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+pub fn run_native_gui(shared: Arc<Mutex<RpcCore>>, running: Arc<AtomicBool>) -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([560.0, 620.0])
+        .with_min_inner_size([460.0, 480.0])
+        .with_title("Ember");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Ember",
+        options,
+        Box::new(move |cc| Ok(Box::new(PhoenixGuiApp::new(cc, shared, running)))),
+    )
+    .map_err(|e| format!("Failed to launch native GUI: {e}"))
+}
