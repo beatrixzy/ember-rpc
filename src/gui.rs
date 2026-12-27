@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
 
 const DISCORD_DEV_PORTAL_URL: &str = "https://discord.com/developers/applications";
 
@@ -28,6 +30,8 @@ struct DecodedArt {
 pub struct PhoenixGuiApp {
     shared: Arc<Mutex<RpcCore>>,
     running: Arc<AtomicBool>,
+    allow_close: Arc<AtomicBool>,
+    _tray: Option<TrayIcon>,
     draft: AppConfig,
     setup_mode: bool,
     setup_error: Option<String>,
@@ -36,6 +40,75 @@ pub struct PhoenixGuiApp {
     loaded_art_url: Option<String>,
     pending_art: Arc<Mutex<Option<DecodedArt>>>,
     art_texture: Option<egui::TextureHandle>,
+}
+
+fn load_tray_icon_image() -> Option<TrayIconImage> {
+    let bytes = include_bytes!("../assets/icon_256.png");
+    let img = image::load_from_memory(bytes)
+        .ok()?
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    TrayIconImage::from_rgba(img.into_raw(), width, height).ok()
+}
+
+fn init_system_tray(
+    ctx: egui::Context,
+    shared: Arc<Mutex<RpcCore>>,
+    running: Arc<AtomicBool>,
+    allow_close: Arc<AtomicBool>,
+) -> Option<TrayIcon> {
+    let show_item = MenuItem::new("Open Ember", true, None);
+    let resync_item = MenuItem::new("Re-sync Discord", true, None);
+    let sep = PredefinedMenuItem::separator();
+    let quit_item = MenuItem::new("Quit Ember", true, None);
+
+    let show_id = show_item.id().clone();
+    let resync_id = resync_item.id().clone();
+    let quit_id = quit_item.id().clone();
+
+    let menu = Menu::with_items(&[&show_item, &resync_item, &sep, &quit_item]).ok()?;
+
+    let mut builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Ember — Discord Phoenix RPC");
+    if let Some(icon) = load_tray_icon_image() {
+        builder = builder.with_icon(icon);
+    }
+    let tray = builder.build().ok()?;
+
+    // Listen for tray menu clicks on a dedicated background thread so clicking "Open Ember"
+    // or "Quit Ember" still responds immediately even while the main window is hidden.
+    thread::spawn(move || {
+        let menu_rx = MenuEvent::receiver();
+        while running.load(Ordering::SeqCst) {
+            if let Ok(event) = menu_rx.recv_timeout(Duration::from_millis(200)) {
+                if event.id == show_id {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                } else if event.id == resync_id {
+                    shared.lock().unwrap().force_reconnect();
+                    ctx.request_repaint();
+                } else if event.id == quit_id {
+                    allow_close.store(true, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    {
+                        let mut core = shared.lock().unwrap();
+                        core.ipc.clear_activity();
+                        core.ipc.close();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                    thread::sleep(Duration::from_millis(300));
+                    std::process::exit(0);
+                }
+            }
+        }
+    });
+
+    Some(tray)
 }
 
 impl PhoenixGuiApp {
@@ -58,10 +131,19 @@ impl PhoenixGuiApp {
             core.config.clone()
         };
         let setup_mode = !draft.discord.has_valid_client_id();
+        let allow_close = Arc::new(AtomicBool::new(false));
+        let tray = init_system_tray(
+            cc.egui_ctx.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&running),
+            Arc::clone(&allow_close),
+        );
 
         Self {
             shared,
             running,
+            allow_close,
+            _tray: tray,
             draft,
             setup_mode,
             setup_error: None,
@@ -88,6 +170,17 @@ impl PhoenixGuiApp {
         core.force_resync = true;
         core.log("[Settings] Saved and applied.");
         self.save_banner = Some("Saved!".to_string());
+    }
+
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.allow_close.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        {
+            let mut core = self.shared.lock().unwrap();
+            core.ipc.clear_activity();
+            core.ipc.close();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn maybe_fetch_artwork_texture(&mut self, ctx: &egui::Context, url: Option<&str>) {
@@ -118,7 +211,7 @@ impl PhoenixGuiApp {
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
             if let Ok(resp) = ureq::get(&url_owned)
-                .set("User-Agent", "ember-rpc/0.3")
+                .set("User-Agent", "ember-rpc/1.0")
                 .timeout(Duration::from_secs(4))
                 .call()
             {
@@ -261,6 +354,9 @@ impl PhoenixGuiApp {
                     .color(TEXT),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Quit").clicked() {
+                    self.quit_app(ctx);
+                }
                 if ui.button("Re-sync").clicked() {
                     self.shared.lock().unwrap().force_reconnect();
                 }
@@ -418,7 +514,7 @@ impl PhoenixGuiApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.draft.headless, "Start Headless Next Launch");
+                    ui.checkbox(&mut self.draft.headless, "Start Minimized to Tray");
                     ui.checkbox(&mut self.show_advanced, "Jellyfin / VLC / ListenBrainz Details");
                 });
 
@@ -500,6 +596,16 @@ impl PhoenixGuiApp {
 
 impl eframe::App for PhoenixGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Closing the window hides it to the menu bar / system tray instead of killing RPC,
+        // unless the user explicitly clicked "Quit" or no tray icon is available.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close.load(Ordering::SeqCst)
+            && self._tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.setup_mode {
@@ -520,7 +626,6 @@ impl eframe::App for PhoenixGuiApp {
     }
 }
 
-
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/icon_256.png");
     let img = image::load_from_memory(bytes).ok()?.into_rgba8();
@@ -532,10 +637,15 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
-pub fn run_native_gui(shared: Arc<Mutex<RpcCore>>, running: Arc<AtomicBool>) -> Result<(), String> {
+pub fn run_native_gui(
+    shared: Arc<Mutex<RpcCore>>,
+    running: Arc<AtomicBool>,
+    start_minimized: bool,
+) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([560.0, 620.0])
         .with_min_inner_size([460.0, 480.0])
+        .with_visible(!start_minimized)
         .with_title("Ember");
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
