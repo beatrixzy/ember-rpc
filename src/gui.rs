@@ -1,5 +1,6 @@
 use crate::app::RpcCore;
 use crate::config::{save_config, AppConfig};
+use crate::players::{jellyfin_sign_in, jellyfin_verify_api_key, normalize_jellyfin_url};
 use eframe::egui;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,6 +202,8 @@ struct DecodedArt {
     rgba: Vec<u8>,
 }
 
+type JellyfinAuthResult = Result<(String, String, String), String>;
+
 pub struct PhoenixGuiApp {
     shared: Arc<Mutex<RpcCore>>,
     running: Arc<AtomicBool>,
@@ -213,6 +216,15 @@ pub struct PhoenixGuiApp {
     setup_error: Option<String>,
     save_banner: Option<String>,
     show_advanced: bool,
+    show_jellyfin_modal: bool,
+    jf_use_api_key: bool,
+    jf_url: String,
+    jf_username: String,
+    jf_password: String,
+    jf_api_key: String,
+    jf_busy: bool,
+    jf_error: Option<String>,
+    jf_result: Arc<Mutex<Option<JellyfinAuthResult>>>,
     loaded_art_url: Option<String>,
     pending_art: Arc<Mutex<Option<DecodedArt>>>,
     art_texture: Option<egui::TextureHandle>,
@@ -321,6 +333,10 @@ impl PhoenixGuiApp {
         // Wait 2 frames before hiding so eframe finishes its forced initial `set_visible(true)`.
         let pending_initial_hide = if start_minimized && tray.is_some() { 2 } else { 0 };
 
+        let jf_url = draft.players.jellyfin.server_url.clone();
+        let jf_username = draft.players.jellyfin.username.clone();
+        let jf_api_key = draft.players.jellyfin.api_key.clone();
+
         Self {
             shared,
             running,
@@ -333,10 +349,226 @@ impl PhoenixGuiApp {
             setup_error: None,
             save_banner: None,
             show_advanced: false,
+            show_jellyfin_modal: false,
+            jf_use_api_key: false,
+            jf_url,
+            jf_username,
+            jf_password: String::new(),
+            jf_api_key,
+            jf_busy: false,
+            jf_error: None,
+            jf_result: Arc::new(Mutex::new(None)),
             loaded_art_url: None,
             pending_art: Arc::new(Mutex::new(None)),
             art_texture: None,
         }
+    }
+
+    fn open_jellyfin_modal(&mut self) {
+        self.jf_url = self.draft.players.jellyfin.server_url.clone();
+        self.jf_username = self.draft.players.jellyfin.username.clone();
+        self.jf_api_key = self.draft.players.jellyfin.api_key.clone();
+        self.jf_password.clear();
+        self.jf_error = None;
+        self.jf_busy = false;
+        self.show_jellyfin_modal = true;
+    }
+
+    fn start_jellyfin_connect(&mut self, ctx: &egui::Context) {
+        if self.jf_busy {
+            return;
+        }
+        self.jf_error = None;
+        self.jf_busy = true;
+
+        let url = normalize_jellyfin_url(&self.jf_url);
+        let use_api_key = self.jf_use_api_key;
+        let username = self.jf_username.trim().to_string();
+        let password = self.jf_password.clone();
+        let api_key = self.jf_api_key.trim().to_string();
+        let slot = Arc::clone(&self.jf_result);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let outcome = if use_api_key {
+                jellyfin_verify_api_key(&url, &api_key).map(|_| (url, api_key, username))
+            } else {
+                jellyfin_sign_in(&url, &username, &password)
+                    .map(|(token, resolved_user)| (url, token, resolved_user))
+            };
+            *slot.lock().unwrap() = Some(outcome);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn render_jellyfin_modal(&mut self, ctx: &egui::Context) {
+        if let Some(res) = self.jf_result.lock().unwrap().take() {
+            self.jf_busy = false;
+            match res {
+                Ok((url, token, user)) => {
+                    self.draft.players.jellyfin.server_url = url;
+                    self.draft.players.jellyfin.api_key = token;
+                    self.draft.players.jellyfin.username = user.clone();
+                    self.draft.players.jellyfin.enabled = true;
+                    self.jf_password.clear();
+                    self.jf_error = None;
+                    self.show_jellyfin_modal = false;
+                    self.apply_draft();
+                    self.save_banner = Some(if user.is_empty() {
+                        "Jellyfin connected!".to_string()
+                    } else {
+                        format!("Jellyfin connected as {user}!")
+                    });
+                }
+                Err(err) => {
+                    self.jf_error = Some(err);
+                }
+            }
+        }
+
+        if !self.show_jellyfin_modal {
+            return;
+        }
+
+        egui::Window::new("Connect to Jellyfin")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(420.0, 260.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let sign_in_btn = egui::Button::new(
+                        egui::RichText::new("Sign In")
+                            .strong()
+                            .color(if !self.jf_use_api_key { TEXT } else { MUTED }),
+                    )
+                    .fill(if !self.jf_use_api_key { ACCENT } else { PANEL_2 });
+                    if ui.add(sign_in_btn).clicked() && !self.jf_busy {
+                        self.jf_use_api_key = false;
+                        self.jf_error = None;
+                    }
+
+                    let api_key_btn = egui::Button::new(
+                        egui::RichText::new("API Key")
+                            .strong()
+                            .color(if self.jf_use_api_key { TEXT } else { MUTED }),
+                    )
+                    .fill(if self.jf_use_api_key { ACCENT } else { PANEL_2 });
+                    if ui.add(api_key_btn).clicked() && !self.jf_busy {
+                        self.jf_use_api_key = true;
+                        self.jf_error = None;
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                ui.label(egui::RichText::new("Server URL").size(12.0).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.jf_url)
+                        .hint_text("http://192.168.1.100:8096 or https://jellyfin.example.com")
+                        .desired_width(f32::INFINITY),
+                );
+
+                ui.add_space(8.0);
+
+                if !self.jf_use_api_key {
+                    ui.label(egui::RichText::new("Username").size(12.0).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.jf_username)
+                            .hint_text("Your Jellyfin username")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Password").size(12.0).color(MUTED));
+                    let pw_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.jf_password)
+                            .password(true)
+                            .hint_text("Password (never saved on disk)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if pw_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !self.jf_busy
+                    {
+                        self.start_jellyfin_connect(ctx);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Ember exchanges your login for a Jellyfin access token — your password is never saved.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                } else {
+                    ui.label(egui::RichText::new("API Key").size(12.0).color(MUTED));
+                    let key_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.jf_api_key)
+                            .hint_text("Paste your Jellyfin API key")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if key_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !self.jf_busy
+                    {
+                        self.start_jellyfin_connect(ctx);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Username filter (optional)")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.jf_username)
+                            .hint_text("Leave blank to track any active audio session")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+
+                if let Some(ref err) = self.jf_error {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(err).size(12.0).color(AMBER));
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let action_label = if self.jf_busy {
+                        "Connecting…"
+                    } else if self.jf_use_api_key {
+                        "Connect & Verify"
+                    } else {
+                        "Sign In & Connect"
+                    };
+                    let connect_btn = ui.add_enabled(
+                        !self.jf_busy,
+                        egui::Button::new(egui::RichText::new(action_label).strong().color(TEXT))
+                            .fill(ACCENT),
+                    );
+                    if connect_btn.clicked() {
+                        self.start_jellyfin_connect(ctx);
+                    }
+
+                    if self.jf_use_api_key {
+                        let base = normalize_jellyfin_url(&self.jf_url);
+                        if ui
+                            .add_enabled(!base.is_empty(), egui::Button::new("Open API Keys Page"))
+                            .clicked()
+                        {
+                            let _ = open::that(format!("{base}/web/#/dashboard/keys"));
+                        }
+                    }
+
+                    if ui.button("Cancel").clicked() {
+                        self.show_jellyfin_modal = false;
+                        self.jf_password.clear();
+                        self.jf_busy = false;
+                        if self.draft.players.jellyfin.api_key.trim().is_empty() {
+                            self.draft.players.jellyfin.enabled = false;
+                        }
+                    }
+                });
+            });
     }
 
     fn apply_draft(&mut self) {
@@ -692,7 +924,14 @@ impl PhoenixGuiApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.draft.players.apple_music.enabled, "Apple Music");
                     ui.checkbox(&mut self.draft.players.vlc.enabled, "VLC");
+                    let prev_jf = self.draft.players.jellyfin.enabled;
                     ui.checkbox(&mut self.draft.players.jellyfin.enabled, "Jellyfin");
+                    if !prev_jf
+                        && self.draft.players.jellyfin.enabled
+                        && self.draft.players.jellyfin.api_key.trim().is_empty()
+                    {
+                        self.open_jellyfin_modal();
+                    }
                     ui.checkbox(&mut self.draft.players.windows_smtc.enabled, "Windows SMTC");
                     ui.checkbox(&mut self.draft.players.linux_mpris.enabled, "Linux MPRIS");
                     ui.checkbox(&mut self.draft.players.listenbrainz.enabled, "ListenBrainz");
@@ -701,7 +940,16 @@ impl PhoenixGuiApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.draft.headless, "Start Minimized to Tray");
-                    ui.checkbox(&mut self.show_advanced, "Jellyfin / VLC / ListenBrainz Details");
+                    let jf_connected = !self.draft.players.jellyfin.api_key.trim().is_empty();
+                    let jf_btn_label = if jf_connected {
+                        "Jellyfin: Connected (Edit)"
+                    } else {
+                        "Connect Jellyfin…"
+                    };
+                    if ui.button(jf_btn_label).clicked() {
+                        self.open_jellyfin_modal();
+                    }
+                    ui.checkbox(&mut self.show_advanced, "VLC / ListenBrainz");
                 });
 
                 if self.show_advanced {
@@ -711,18 +959,6 @@ impl PhoenixGuiApp {
                         .rounding(8.0)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Jellyfin URL:");
-                                ui.text_edit_singleline(&mut self.draft.players.jellyfin.server_url);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Jellyfin API Key:");
-                                ui.text_edit_singleline(&mut self.draft.players.jellyfin.api_key);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Jellyfin User:");
-                                ui.text_edit_singleline(&mut self.draft.players.jellyfin.username);
-                            });
                             ui.horizontal(|ui| {
                                 ui.label("VLC HTTP Password:");
                                 ui.text_edit_singleline(&mut self.draft.players.vlc.password);
@@ -810,6 +1046,7 @@ impl eframe::App for PhoenixGuiApp {
                 }
             });
         });
+        self.render_jellyfin_modal(ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
